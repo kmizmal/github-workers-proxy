@@ -9,7 +9,7 @@
 - 静态资源（`github.githubassets.com`）
 - `/` 自动兼容入口（无前缀路径回退 `github.com`，并识别完整的 GitHub URL 路径）
 
-同时实现敏感路径黑名单、固定上游白名单、请求/响应头清洗、超时、流式转发和结构化日志。
+同时实现敏感路径与仓库级黑名单、固定上游白名单、请求/响应头清洗、超时、流式转发和结构化日志。
 
 > 这不是 GitHub 官方组件。登录、会话、账号设置等路径有意不支持；需要登录的私有内容请用 API token 或 raw 的签名 `token` 查询参数。
 
@@ -125,28 +125,30 @@ gh secret set CLOUDFLARE_ACCOUNT_ID --repo kmizmal/github-workers-proxy
 - `url.search` 原样追加到上游 URL，不经过 `URLSearchParams` 重新排序或重编码；`?token=...`、`?ref=...`、`?per_page=1` 都会保留。
 - 查询串**从不写入日志**。唯一读取查询参数名的地方是：raw 路径存在 `token` 时禁止缓存。
 
-## 敏感路径黑名单
+## 敏感路径与仓库黑名单
+
+### 路径规则
 
 规则集中在 `src/index.js` 的 `BLACKLIST_RULES`，支持三类：
 
 | 类型 | 配置位置 | 语义 | 示例 |
 | --- | --- | --- | --- |
 | 精确 | `exact` | 规范化后完整相等 | `/login`、`/logout`、`/session`、`/.git/config`、`/.env` |
-| 前缀 | `prefix` | 等于规则或后面接 `/` | `/settings`、`/account` |
-| 通配符 | `wildcard` | `*` 匹配一个路径段，`**` 匹配零个或多个路径段 | `/organizations/*/settings`、`/repos/*/*/keys`、`/**/.ssh/**` |
+| 前缀 | `prefix` | 等于规则或后面接 `/` | `/settings`、`/account`、`/signup`、`/password_reset` |
+| 通配符 | `wildcard` | `*` 匹配一个路径段，`**` 匹配零个或多个路径段 | `/organizations/*/settings`、`/repos/*/*/keys`、`/**/id_rsa` |
 
 匹配顺序固定为 **exact → prefix → wildcard**；同类内按配置顺序，先命中者为最终规则。
 
-当前规则覆盖：
+规则可以带 `routes: ["api"]`。这类规则只会在解析出 `/api` 路由后的上游路径检查阶段生效，用于只存在于 `api.github.com` 的账户/凭证端点；入口路径检查时会跳过。对当前路由不适用的规则会被跳过，不改变适用规则的匹配顺序。
 
-- 精确：`/login`、`/logout`、`/session`、`/.git/config`、`/.env`
-- 前缀：`/settings`、`/account`
-- 通配符：
-  - `/login/**`、`/logout/**`、`/session/**`
-  - `/organizations/*/settings` 及其子路径
-  - `/repos/*/*/settings`、`/repos/*/*/keys`、`/repos/*/*/hooks` 及其子路径
-  - github.com 网页仓库设置路径 `/*/*/settings` 及其子路径
-  - 任意层级的 `/**/.env`、`/**/.git/config`、`/**/.ssh`、`/**/.ssh/**`
+**对初始要求的审计结果**：`/login`、`/logout`、`/session`、`/settings`、`/account`、`/organizations/*/settings`、`/repos/*/*/settings`、`/repos/*/*/keys`、`/repos/*/*/hooks`、`/.git/config`、`/.env`、`/.ssh/*` 均已覆盖。本次又补齐了：
+
+- 认证/注册流程：`/sessions`、`/signup`、`/password_reset`、`/join`、`/account_verifications`；账号页 `/notifications`、`/codespaces`
+- 组织/企业：`/orgs/*/people`、`/orgs/*/sso`、`/orgs/*/teams`、`/orgs/*/invitations`、`/orgs/*/settings`、`/enterprises/*/settings` 及其子路径
+- 仓库/组织管理 API（仅 `/api` 路由）：Actions secrets/runners/permissions、Environment secrets、Collaborators、Invitations、Teams、Branch protection、Rulesets、Transfer、Org hooks/installations
+- 账户/凭证 API（仅 `/api` 路由）：`/user/keys`、`/user/emails`、`/user/ssh_signing_keys`、`/user/gpg_keys`、`/user/installations`、`/user/migrations`、`/user/social_accounts`、`/user/docker/credentials`、`/user/codespaces/secrets`、`/app/installations`、`/authorizations`、`/applications/grants`
+- 宽松命名空间（仅 `/api` 路由，按“宁错杀不放过”整段拦截）：`/user`、`/app`、`/installation`、`/applications`、`/authorizations`、`/graphql`、`/repositories`、`/gists`、`/enterprises`、`/scim`、`/staff`、`/admin`、`/search/code`；仓库/组织的 `actions`、`dependabot`、`codespaces`、`environments`、`pages`、`members`、`teams`、`invitations`、`personal-access-token-grants`、`audit-log`、`credential-authorizations` 等命名空间。`/api/graphql` 与数字 ID 的 `/api/repositories/*` 是仓库黑名单的已知绕过面，因此整段关闭。
+- 任意层级的敏感目录/文件：`/**/.git`、`/**/.git/**`、`/**/.gnupg`、`/**/.gnupg/**`、`/**/.git-credentials`、`/**/.netrc`、`/**/.pypirc`、`/**/.npmrc`、`/**/.aws/credentials`、`/**/.aws/config`、`/**/.kube/config`、`/**/.docker/config.json`、`/**/id_rsa`、`/**/id_dsa`、`/**/id_ecdsa`、`/**/id_ed25519`、`/**/wp-config.php`、`/**/.env.local`、`/**/.env.production`、`/**/.env.production.local`、`/**/.env.development.local`、`/**/.env.staging.local`、`/**/.env.test.local`、`/**/.envrc`。`.env.example`、`.env.sample`、`.gitignore`、`id_rsa.pub` 不会被拦截。
 
 实现细节：
 
@@ -161,7 +163,23 @@ gh secret set CLOUDFLARE_ACCOUNT_ID --repo kmizmal/github-workers-proxy
 状态码 `403`，`Cache-Control: no-store`，不包含规则 id/pattern 或任何内部细节。规则 id 只写内部结构化日志。
 
 - 上游重定向落到黑名单时同样返回 `403`（例如 GitHub 把私有页面 302 到 `/login`）。
-- 增加/删除规则只改 `BLACKLIST_RULES`，不需要碰请求处理逻辑。
+- 增加/删除路径规则只改 `BLACKLIST_RULES`，不需要碰请求处理逻辑。完整名单以 `src/index.js` 为准。
+
+### 仓库级黑名单
+
+仓库级名单由 `src/index.js` 的两部分组成，均按“宁错杀不放过”配置：
+
+- `BLOCKED_REPOSITORIES`：15 个精确 `owner/repo`，包括 `ytisf/theZoo`、`Endermanch/MalwareDatabase`、`0xDanielLopez/phishing_kits`、`M4cs/BlackEye-Python`、`RamadhanAmizudin/malware`、`fabrimagic72/malware-samples`、`jstrosch/malware-samples`、`ashishb/android-malware`、`Da2dalus/The-MALWARE-Repo`、`InQuest/malware-samples`、`HynekPetrak/javascript-malware-collection`、`cryptwareapps/Malware-Database`、`funtimes-ninja/malware`、`inc0d3/malware`、`gentilkiwi/mimikatz`。
+- `BLOCKED_REPOSITORY_PATTERNS`：宽松关键词，匹配完整 `owner/repo`（含 owner 或 repo 任一段的任意位置），当前包含 `malware`、`phish`、`stealer`、`ransom`、`botnet`、`ddos`、`keylogger`、`rootkit`、`trojan`、`spyware`、`backdoor`、`dropper`、`grabber`、`wiper`、`cryptominer`、`xmrig`、`crack`、`keygen`、`warez`、`piracy`、`pirated`、`nulled`、`combolist`、`credential-dump`、`password-dump`、`exploit`、`shellcode`、`hacktool`、`bruteforce`、`brute-force`、`mailbomb`、`stresser`、`booter`、`csam`、`doxx`、`0day`、`mimikatz`、`carding`。
+
+这会故意命中安全研究、攻防工具和带关键词的示例仓库（例如 `security/malware-analysis`、`x/Phishing-Kit`），不是对仓库作者的法律认定；如果只想用精确名单，清空 `BLOCKED_REPOSITORY_PATTERNS` 即可。实际收到 abuse 报告后，在两个数组里增删即可。
+
+- 精确列表先于关键词模式；同一仓库命中多条规则时日志记录第一个命中的 `ruleId`。
+- 匹配大小写不敏感，`.git` 后缀归一到同一仓库；精确条目不会按前缀命中，所以 `ytisf/theZoo-extra` 不会被精确条目拦截。
+- 仓库页、Raw、API、Release 与 `/` 自动兼容路径都会检查；重定向目标也会再次检查。
+- 命中后同样返回通用 `403`、不泄露名单；内部日志使用 `github_proxy.blacklist_hit`，`ruleId` 以 `repo.` 或 `repo-pattern.` 开头，查询串仍不写入日志。
+- 仓库提取规则：`api.github.com` 使用 `/repos/{owner}/{repo}`；`github.com`、`raw.githubusercontent.com`、`codeload.github.com`、`media.githubusercontent.com` 使用路径前两段 `/{owner}/{repo}`。
+- 为防绕过，`/api/graphql`、`/api/repositories/*`、`/api/search/code` 已整段拦截；因此响应头 `Link` 若指向 `/repositories/{id}` 会被移除，这类数字 ID 的 API 不再代理。
 
 ## 请求头与响应头
 
@@ -269,7 +287,9 @@ gh secret set CLOUDFLARE_ACCOUNT_ID --repo kmizmal/github-workers-proxy
 - `CONFIG`：默认超时、重定向次数、默认 User-Agent。
 - `ROUTES`：新增服务前缀时只需在这里加一项，并从 `findRoute`/`buildUpstreamUrl` 自动生效；主机白名单由 `ROUTES` + `FOLLOW_REDIRECT_HOSTS` 派生。
 - `FOLLOW_REDIRECT_HOSTS`：仅 GET/HEAD 下载重定向跟随白名单。
-- `BLACKLIST_RULES`：exact / prefix / wildcard 三类黑名单规则。
+- `BLACKLIST_RULES`：exact / prefix / wildcard 三类路径黑名单规则；部分规则带 `routes: ["api"]`，只在 `/api` 的上游路径检查阶段生效。
+- `API_ROUTE_SCOPE`、`API_SENSITIVE_PATH_RULES`：仅 `/api` 生效的更细规则清单。
+- `BLOCKED_REPOSITORIES`、`BLOCKED_REPOSITORY_PATTERNS`：仓库级精确名单与宽松关键词模式。
 - `REQUEST_HEADER_DENYLIST`、`RESPONSE_HEADER_DENYLIST`：头清洗列表。
 
 测试：
@@ -282,6 +302,8 @@ npm run check
 ### 已知边界
 
 - 登录、Cookie 会话、账号/仓库设置、Deploy keys、Webhooks 等路径被黑名单拦截或有意识地不转发登录态。
+- 按“宁错杀不放过”的宽松策略，`/api/user/**`、`/api/graphql`、`/api/repositories/**`、`/api/gists`、仓库/组织 Actions 与 Dependabot 等命名空间整段不可用；依赖这些 API 的客户端会收到 `403`。仓库关键词模式也会拦截安全研究和攻防工具仓库。
+- 仓库黑名单按路径中的 `owner/repo` 判断；`/api/graphql` 和数字仓库 ID 的 `/api/repositories/*` 可绕过该判断，所以已被整段拦截。正常 API 响应若带 `/repositories/{id}` 的 `Link` 头，该 `Link` 会被移除。
 - 不支持 GitHub uploads host（`uploads.github.com`）；需要发布 Release 资产时可在本地用 API token 直接走 `api.github.com`。
 - 不代理 WebSocket。
 - 不主动写 Cloudflare Cache API；缓存栏表示“是否允许上游/外层缓存遵循缓存头”。
@@ -451,6 +473,36 @@ curl -sS -o /dev/null -w 'api:  HTTP %{http_code} %{content_type}\n' \
 
 显式前缀仍然优先，例如 `/raw/...` 不会因为新增自动兼容而变成 `github.com/raw/...`。
 
+### 14. 补齐的敏感路径
+
+```bash
+curl -sS -o /dev/null -w 'signup:         HTTP %{http_code}\n' "$WORKER/signup"
+curl -sS -o /dev/null -w 'api user keys:  HTTP %{http_code}\n' "$WORKER/api/user/keys"
+curl -sS -o /dev/null -w 'api user repos: HTTP %{http_code}\n' "$WORKER/api/user/repos"
+curl -sS -o /dev/null -w 'graphql:        HTTP %{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  --data '{"query":"{viewer{login}}"}' \
+  "$WORKER/api/graphql"
+curl -sS -o /dev/null -w 'private ssh key: HTTP %{http_code}\n' \
+  "$WORKER/raw/acme/demo/main/id_rsa"
+```
+
+预期：全部为 `403`。仅 API 规则只会在 `/api` 路由解析后的上游路径阶段生效；仓库页、Raw 上同名路径不会被误判。
+
+### 15. 仓库级黑名单
+
+```bash
+curl -sS -i "$WORKER/github/ytisf/theZoo"
+curl -sS -o /dev/null -w 'raw blocked: HTTP %{http_code}\n' \
+  "$WORKER/raw/ytisf/theZoo/master/README.md"
+curl -sS -o /dev/null -w 'api blocked: HTTP %{http_code}\n' \
+  "$WORKER/api/repos/0xDanielLopez/phishing_kits"
+curl -sS -o /dev/null -w 'pattern blocked: HTTP %{http_code}\n' \
+  "$WORKER/github/attacker/MyMalwareKit"
+```
+
+预期：均为 `403`；响应 body 是通用 `forbidden` 信息，不包含仓库名或规则 id；不同的入口前缀与完整 URL 自动路径都会命中同一个仓库级条目。最后一条演示的是宽松关键词规则（`*malware*`），精确名单会先于模式匹配。
+
 > 未登录访问 GitHub API 有每 IP 60 次/小时的限制。验证 API 命令时可以加 `-H "Authorization: Bearer $GITHUB_TOKEN"`；本代理会把它转发给 `api.github.com`，不会把 token 写进日志。
 
 ## 实现验证记录
@@ -468,7 +520,14 @@ curl -sS -o /dev/null -w 'api:  HTTP %{http_code} %{content_type}\n' \
 
 - 根路径 `/` 与无前缀路径 `/cloudflare/workers-sdk` 均映射到 `github.com`；完整 `raw`/`api`/`assets` URL 路径按主机自动映射，非白名单完整 URL 主机返回 `404`。
 - 自动兼容路由的上游重定向改写成无前缀入口路径（避免 `//host` 形式的协议相对 Location）。
-- `npm test` 34/34 通过，`npm run check` 通过；测试覆盖根路径、未前缀路径、完整 URL 自动映射、完整 API URL 鉴权转发和非白名单主机拒绝。
+- 当时 `npm test` 34/34 通过，`npm run check` 通过；测试覆盖根路径、未前缀路径、完整 URL 自动映射、完整 API URL 鉴权转发和非白名单主机拒绝。
+
+在 2026-12-23 的敏感路径与仓库黑名单加固后：
+
+- 初始要求中的敏感路径全部覆盖；新增认证流程、组织/企业管理、整个账户与授权 API 命名空间、GraphQL/数字仓库 ID 绕过面、账户页与 Git 元数据/凭据文件规则。
+- 新增仓库级精确名单 + 宽松关键词模式；仓库页、Raw、API、Release、自动兼容路径和重定向目标都会检查。按“宁错杀不放过”，`security/malware-analysis` 等安全研究仓库也会命中；`ytisf/theZoo-extra` 这类不含关键词的相似名仍不会被精确条目误伤。
+- Node 直接调用 Worker handler 的联网冒烟：`/github/octocat/Hello-World`、`/api/repos/octocat/Hello-World`、`/raw/octocat/Hello-World/master/README` 均 `200`；`/signup`、`/api/user/keys`、`/api/user/repos`、`/api/graphql`、`/https://api.github.com/user/keys` 以及被封仓库/关键词仓库的仓库页、Raw、API 路径均 `403`。
+- `npm test` 40/40 通过，`npm run check` 通过。
 
 > Node 的真实联网冒烟测试中，POST body 需要给 Node 的 `fetch` 临时加 `duplex: "half"`；这是 Node/undici 的要求，Cloudflare Workers 的 `fetch` 不需要该参数。部署到 Workers 后以 README 的 curl 命令验证即可。
 
@@ -478,6 +537,7 @@ curl -sS -o /dev/null -w 'api:  HTTP %{http_code} %{content_type}\n' \
 
 - Workers Fetch、压缩与重定向行为：[Cloudflare Workers Fetch](https://developers.cloudflare.com/workers/runtime-apis/fetch/)
 - Request、`request.signal`、重定向时敏感头处理：[Cloudflare Workers Request](https://developers.cloudflare.com/workers/runtime-apis/request/)
+- GitHub 可接受使用政策（恶意软件、钓鱼等滥用类别）：[GitHub Acceptable Use Policies](https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies)
 - Response 构造函数、`Content-Length` 与 `encodeBody`：[Cloudflare Workers Response](https://developers.cloudflare.com/workers/runtime-apis/response/)
 - Streams 与 128 MB 内存限制下的流式处理：[Cloudflare Workers Streams](https://developers.cloudflare.com/workers/runtime-apis/streams/)
 - Workers 配置与 Wrangler：[Wrangler install/update](https://developers.cloudflare.com/workers/wrangler/install-and-update/)；`package.json` 要求 `wrangler ^4.173.1`

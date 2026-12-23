@@ -234,7 +234,7 @@ for (const route of ROUTES) {
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
 // ============================================================================
-// 2. 敏感路径黑名单
+// 2. 敏感路径与仓库黑名单
 // ============================================================================
 
 /**
@@ -249,6 +249,11 @@ const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
  * 匹配顺序固定为：exact -> prefix -> wildcard。
  * 同一类内使用配置顺序。先命中者即返回。
  *
+ * 规则可带 `routes: ["api"]`：这类规则只在该路由解析后的上游路径检查阶段
+ * 生效（入口路径检查时尚未解析路由，因此会跳过）。用于只存在于
+ * api.github.com 的账户/凭证端点，避免误伤 github.com/raw 上的同名路径。
+ * 这不改变匹配顺序；对当前路由不适用的规则会被跳过。
+ *
  * 通配符语义：
  *   - `*`   匹配一个路径段（不含 `/`）
  *   - `**`  匹配零个或多个路径段（可以跨 `/`）
@@ -258,6 +263,85 @@ const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
  *   2. 去掉前缀后、真正发往 GitHub 的上游路径。
  * 因此 `/github/login`、`/api/repos/o/r/keys`、`/raw/o/r/main/.env` 都会命中。
  */
+// 仅作用于 /api 路由的规则标记。规则里的 pattern 仍是去掉 /api 前缀后的
+// 上游路径；这样 /api/user/keys 和完整 URL /https://api.github.com/user/keys
+// 都会在解析出 route=api 后的上游路径阶段命中。
+const API_ROUTE_SCOPE = Object.freeze(["api"]);
+
+// 仅 api.github.com 暴露的账户、凭证与仓库管理端点。每个 pattern 自动生成
+// “端点本身”和“端点任意子路径”两条通配规则，方便后续增删。
+const API_SENSITIVE_PATH_RULES = Object.freeze(
+  [
+    ["api.user-keys", "/user/keys"],
+    ["api.user-emails", "/user/emails"],
+    ["api.user-ssh-signing-keys", "/user/ssh_signing_keys"],
+    ["api.user-gpg-keys", "/user/gpg_keys"],
+    ["api.user-installations", "/user/installations"],
+    ["api.user-migrations", "/user/migrations"],
+    ["api.user-social-accounts", "/user/social_accounts"],
+    ["api.user-docker-credentials", "/user/docker/credentials"],
+    ["api.user-codespaces-secrets", "/user/codespaces/secrets"],
+    ["api.app-installations", "/app/installations"],
+    ["api.authorizations", "/authorizations"],
+    ["api.applications-grants", "/applications/grants"],
+    ["api.repo-actions-secrets", "/repos/*/*/actions/secrets"],
+    ["api.repo-actions-runners", "/repos/*/*/actions/runners"],
+    ["api.repo-actions-permissions", "/repos/*/*/actions/permissions"],
+    ["api.repo-environment-secrets", "/repos/*/*/environments/*/secrets"],
+    ["api.repo-collaborators", "/repos/*/*/collaborators"],
+    ["api.repo-invitations", "/repos/*/*/invitations"],
+    ["api.repo-teams", "/repos/*/*/teams"],
+    ["api.repo-branch-protection", "/repos/*/*/branches/*/protection"],
+    ["api.repo-rulesets", "/repos/*/*/rulesets"],
+    ["api.repo-transfer", "/repos/*/*/transfer"],
+    ["api.org-actions-secrets", "/orgs/*/actions/secrets"],
+    ["api.org-actions-runners", "/orgs/*/actions/runners"],
+    ["api.org-actions-permissions", "/orgs/*/actions/permissions"],
+    ["api.org-hooks", "/orgs/*/hooks"],
+    ["api.org-installations", "/orgs/*/installations"],
+
+    // 宽松命名空间：宁错杀不放过。整个账户/授权/搜索/GraphQL/数字仓库 ID
+    // 或仓库 Actions/依赖机器人/环境/Pages 等管理 API 都不再代理，减少
+    // 绕过仓库黑名单和凭证接口规则的路径。具体规则在前，宽泛规则在后。
+    ["api.user-all", "/user"],
+    ["api.app-all", "/app"],
+    ["api.installation-all", "/installation"],
+    ["api.applications-all", "/applications"],
+    ["api.authorizations-all", "/authorizations"],
+    ["api.graphql", "/graphql"],
+    ["api.repositories", "/repositories"],
+    ["api.gists", "/gists"],
+    ["api.enterprises", "/enterprises"],
+    ["api.scim", "/scim"],
+    ["api.staff", "/staff"],
+    ["api.admin", "/admin"],
+    ["api.search-code", "/search/code"],
+    ["api.repo-actions", "/repos/*/*/actions"],
+    ["api.repo-dependabot", "/repos/*/*/dependabot"],
+    ["api.repo-codespaces", "/repos/*/*/codespaces"],
+    ["api.repo-environments", "/repos/*/*/environments"],
+    ["api.repo-pages", "/repos/*/*/pages"],
+    ["api.org-actions", "/orgs/*/actions"],
+    ["api.org-dependabot", "/orgs/*/dependabot"],
+    ["api.org-codespaces", "/orgs/*/codespaces"],
+    ["api.org-installations-all", "/orgs/*/installations"],
+    ["api.org-hooks-all", "/orgs/*/hooks"],
+    ["api.org-invitations", "/orgs/*/invitations"],
+    ["api.org-members", "/orgs/*/members"],
+    ["api.org-teams", "/orgs/*/teams"],
+    ["api.org-personal-access-token-grants", "/orgs/*/personal-access-token-grants"],
+    ["api.org-audit-log", "/orgs/*/audit-log"],
+    ["api.org-credential-authorizations", "/orgs/*/credential-authorizations"],
+  ].flatMap(([id, pattern]) => [
+    Object.freeze({ id, pattern, routes: API_ROUTE_SCOPE }),
+    Object.freeze({
+      id: `${id}.children`,
+      pattern: `${pattern}/**`,
+      routes: API_ROUTE_SCOPE,
+    }),
+  ]),
+);
+
 export const BLACKLIST_RULES = Object.freeze({
   exact: Object.freeze([
     Object.freeze({ id: "auth.login", pattern: "/login" }),
@@ -271,6 +355,14 @@ export const BLACKLIST_RULES = Object.freeze({
     // 不命中 /settings-other。
     Object.freeze({ id: "account.settings", pattern: "/settings" }),
     Object.freeze({ id: "account.home", pattern: "/account" }),
+    // GitHub 认证/注册流程的其他顶层入口。
+    Object.freeze({ id: "auth.sessions", pattern: "/sessions" }),
+    Object.freeze({ id: "auth.signup", pattern: "/signup" }),
+    Object.freeze({ id: "auth.password-reset", pattern: "/password_reset" }),
+    Object.freeze({ id: "auth.join", pattern: "/join" }),
+    Object.freeze({ id: "auth.account-verifications", pattern: "/account_verifications" }),
+    Object.freeze({ id: "account.notifications", pattern: "/notifications" }),
+    Object.freeze({ id: "account.codespaces", pattern: "/codespaces" }),
   ]),
   wildcard: Object.freeze([
     // 登录/会话的子路径（如 /login/oauth/authorize）
@@ -278,9 +370,21 @@ export const BLACKLIST_RULES = Object.freeze({
     Object.freeze({ id: "auth.logout.children", pattern: "/logout/**" }),
     Object.freeze({ id: "auth.session.children", pattern: "/session/**" }),
 
-    // GitHub 组织设置
+    // GitHub 组织设置、成员与 SSO 页面
     Object.freeze({ id: "org.settings", pattern: "/organizations/*/settings" }),
     Object.freeze({ id: "org.settings.children", pattern: "/organizations/*/settings/**" }),
+    Object.freeze({ id: "org.people", pattern: "/orgs/*/people" }),
+    Object.freeze({ id: "org.people.children", pattern: "/orgs/*/people/**" }),
+    Object.freeze({ id: "org.sso", pattern: "/orgs/*/sso" }),
+    Object.freeze({ id: "org.sso.children", pattern: "/orgs/*/sso/**" }),
+    Object.freeze({ id: "org.teams", pattern: "/orgs/*/teams" }),
+    Object.freeze({ id: "org.teams.children", pattern: "/orgs/*/teams/**" }),
+    Object.freeze({ id: "org.invitations", pattern: "/orgs/*/invitations" }),
+    Object.freeze({ id: "org.invitations.children", pattern: "/orgs/*/invitations/**" }),
+    Object.freeze({ id: "org.admin-settings", pattern: "/orgs/*/settings" }),
+    Object.freeze({ id: "org.admin-settings.children", pattern: "/orgs/*/settings/**" }),
+    Object.freeze({ id: "enterprise.settings", pattern: "/enterprises/*/settings" }),
+    Object.freeze({ id: "enterprise.settings.children", pattern: "/enterprises/*/settings/**" }),
 
     // github.com 的仓库设置页面：/{owner}/{repo}/settings
     Object.freeze({ id: "repo.web-settings", pattern: "/*/*/settings" }),
@@ -299,8 +403,176 @@ export const BLACKLIST_RULES = Object.freeze({
     Object.freeze({ id: "secret.dotenv.nested", pattern: "/**/.env" }),
     Object.freeze({ id: "secret.ssh.dir", pattern: "/**/.ssh" }),
     Object.freeze({ id: "secret.ssh.children", pattern: "/**/.ssh/**" }),
+
+    // 整个 Git 元数据目录、GnuPG 目录
+    Object.freeze({ id: "secret.git-dir", pattern: "/**/.git" }),
+    Object.freeze({ id: "secret.git-dir.children", pattern: "/**/.git/**" }),
+    Object.freeze({ id: "secret.gnupg-dir", pattern: "/**/.gnupg" }),
+    Object.freeze({ id: "secret.gnupg-dir.children", pattern: "/**/.gnupg/**" }),
+
+    // 常见凭据/密钥文件
+    Object.freeze({ id: "secret.git-credentials", pattern: "/**/.git-credentials" }),
+    Object.freeze({ id: "secret.netrc", pattern: "/**/.netrc" }),
+    Object.freeze({ id: "secret.pypirc", pattern: "/**/.pypirc" }),
+    Object.freeze({ id: "secret.npmrc", pattern: "/**/.npmrc" }),
+    Object.freeze({ id: "secret.aws-credentials", pattern: "/**/.aws/credentials" }),
+    Object.freeze({ id: "secret.aws-config", pattern: "/**/.aws/config" }),
+    Object.freeze({ id: "secret.kube-config", pattern: "/**/.kube/config" }),
+    Object.freeze({ id: "secret.docker-config", pattern: "/**/.docker/config.json" }),
+    Object.freeze({ id: "secret.ssh-private-key-rsa", pattern: "/**/id_rsa" }),
+    Object.freeze({ id: "secret.ssh-private-key-dsa", pattern: "/**/id_dsa" }),
+    Object.freeze({ id: "secret.ssh-private-key-ecdsa", pattern: "/**/id_ecdsa" }),
+    Object.freeze({ id: "secret.ssh-private-key-ed25519", pattern: "/**/id_ed25519" }),
+    Object.freeze({ id: "secret.wp-config", pattern: "/**/wp-config.php" }),
+
+    // 常见 .env 私有变体；保留 .env.example / .env.sample 等模板文件可访问
+    Object.freeze({ id: "secret.env-local", pattern: "/**/.env.local" }),
+    Object.freeze({ id: "secret.env-production", pattern: "/**/.env.production" }),
+    Object.freeze({ id: "secret.env-production-local", pattern: "/**/.env.production.local" }),
+    Object.freeze({ id: "secret.env-development-local", pattern: "/**/.env.development.local" }),
+    Object.freeze({ id: "secret.env-staging-local", pattern: "/**/.env.staging.local" }),
+    Object.freeze({ id: "secret.env-test-local", pattern: "/**/.env.test.local" }),
+    Object.freeze({ id: "secret.envrc", pattern: "/**/.envrc" }),
+
+    // 仅 API 可达的账户/凭证/仓库管理路径
+    ...API_SENSITIVE_PATH_RULES,
   ]),
 });
+
+/**
+ * 仓库级黑名单（集中配置，与路径规则分开维护）。
+ *
+ * 每个条目是大小写不敏感的 `owner/repo`，命中后对仓库页、Raw、API、
+ * Release 下载和自动兼容路径统一返回 403。
+ *
+ * 策略：宁错杀不放过。精确名单 + 下面的宽松关键词模式会故意覆盖安全
+ * 研究、攻防工具和示例仓库；不是对仓库作者的法律认定。若需要更保守，
+ * 删除 BLOCKED_REPOSITORY_PATTERNS 中对应模式即可。
+ */
+export const BLOCKED_REPOSITORIES = Object.freeze([
+  Object.freeze({
+    id: "repo.live-malware-archive",
+    repo: "ytisf/theZoo",
+    note: "live malware samples",
+  }),
+  Object.freeze({
+    id: "repo.malware-collection",
+    repo: "Endermanch/MalwareDatabase",
+    note: "malware sample collection",
+  }),
+  Object.freeze({
+    id: "repo.phishing-kit-archive",
+    repo: "0xDanielLopez/phishing_kits",
+    note: "captured phishing kits",
+  }),
+  Object.freeze({
+    id: "repo.phishing-kit-generator",
+    repo: "M4cs/BlackEye-Python",
+    note: "phishing kit generator",
+  }),
+  Object.freeze({
+    id: "repo.malware-samples-ramadhan",
+    repo: "RamadhanAmizudin/malware",
+    note: "malware samples",
+  }),
+  Object.freeze({
+    id: "repo.malware-samples-fabrimagic",
+    repo: "fabrimagic72/malware-samples",
+    note: "honeypot malware samples",
+  }),
+  Object.freeze({
+    id: "repo.malware-samples-jstrosch",
+    repo: "jstrosch/malware-samples",
+    note: "malware samples",
+  }),
+  Object.freeze({
+    id: "repo.android-malware-ashishb",
+    repo: "ashishb/android-malware",
+    note: "Android malware samples",
+  }),
+  Object.freeze({
+    id: "repo.malware-repo-da2dalus",
+    repo: "Da2dalus/The-MALWARE-Repo",
+    note: "malware samples",
+  }),
+  Object.freeze({
+    id: "repo.malware-samples-inquest",
+    repo: "InQuest/malware-samples",
+    note: "malware samples",
+  }),
+  Object.freeze({
+    id: "repo.js-malware-collection",
+    repo: "HynekPetrak/javascript-malware-collection",
+    note: "JavaScript malware samples",
+  }),
+  Object.freeze({
+    id: "repo.malware-database-cryptware",
+    repo: "cryptwareapps/Malware-Database",
+    note: "malware samples and source",
+  }),
+  Object.freeze({
+    id: "repo.malware-samples-funtimes",
+    repo: "funtimes-ninja/malware",
+    note: "malware samples",
+  }),
+  Object.freeze({
+    id: "repo.malware-samples-inc0d3",
+    repo: "inc0d3/malware",
+    note: "malware samples",
+  }),
+  Object.freeze({
+    id: "repo.credential-dumping-tool",
+    repo: "gentilkiwi/mimikatz",
+    note: "credential dumping tool",
+  }),
+]);
+
+/**
+ * 仓库名宽松关键词黑名单：匹配完整 `owner/repo`（不区分大小写），
+ * `*` 匹配任意字符（包括 `/`）。例如 `*malware*` 会命中
+ * `some-owner/MyMalwareKit`、`malware-lab/samples` 和
+ * `owner/malware-analysis`。这是为“宁错杀不放过”故意设置的。
+ */
+export const BLOCKED_REPOSITORY_PATTERNS = Object.freeze([
+  ["repo-pattern.malware", "*malware*"],
+  ["repo-pattern.phish", "*phish*"],
+  ["repo-pattern.stealer", "*stealer*"],
+  ["repo-pattern.ransom", "*ransom*"],
+  ["repo-pattern.botnet", "*botnet*"],
+  ["repo-pattern.ddos", "*ddos*"],
+  ["repo-pattern.keylogger", "*keylogger*"],
+  ["repo-pattern.rootkit", "*rootkit*"],
+  ["repo-pattern.trojan", "*trojan*"],
+  ["repo-pattern.spyware", "*spyware*"],
+  ["repo-pattern.backdoor", "*backdoor*"],
+  ["repo-pattern.dropper", "*dropper*"],
+  ["repo-pattern.grabber", "*grabber*"],
+  ["repo-pattern.wiper", "*wiper*"],
+  ["repo-pattern.cryptominer", "*cryptominer*"],
+  ["repo-pattern.xmrig", "*xmrig*"],
+  ["repo-pattern.crack", "*crack*"],
+  ["repo-pattern.keygen", "*keygen*"],
+  ["repo-pattern.warez", "*warez*"],
+  ["repo-pattern.piracy", "*piracy*"],
+  ["repo-pattern.pirated", "*pirated*"],
+  ["repo-pattern.nulled", "*nulled*"],
+  ["repo-pattern.combolist", "*combolist*"],
+  ["repo-pattern.credential-dump", "*credential-dump*"],
+  ["repo-pattern.password-dump", "*password-dump*"],
+  ["repo-pattern.exploit", "*exploit*"],
+  ["repo-pattern.shellcode", "*shellcode*"],
+  ["repo-pattern.hacktool", "*hacktool*"],
+  ["repo-pattern.bruteforce", "*bruteforce*"],
+  ["repo-pattern.brute-force", "*brute-force*"],
+  ["repo-pattern.mailbomb", "*mailbomb*"],
+  ["repo-pattern.stresser", "*stresser*"],
+  ["repo-pattern.booter", "*booter*"],
+  ["repo-pattern.csam", "*csam*"],
+  ["repo-pattern.doxx", "*doxx*"],
+  ["repo-pattern.0day", "*0day*"],
+  ["repo-pattern.mimikatz", "*mimikatz*"],
+  ["repo-pattern.carding", "*carding*"],
+].map(([id, pattern]) => Object.freeze({ id, pattern })));
 
 const MAX_DECODE_PASSES = 3;
 
@@ -391,21 +663,115 @@ const BLACKLIST_WILDCARD = Object.freeze(
  * 返回第一个命中的黑名单规则对象（包含 id 与 pattern），未命中返回 null。
  * 调用方只应把 rule.id 写入内部日志，不要把规则返回给客户端。
  */
-export function matchBlacklistPath(path) {
+export function matchBlacklistPath(path, route = null) {
   const normalized = normalizePathForMatch(path);
   if (!normalized) return null;
+  const routeId = typeof route === "string" ? route : route?.id ?? null;
 
-  // 固定顺序：精确 -> 前缀 -> 通配符。
+  // 固定顺序：精确 -> 前缀 -> 通配符。带 routes 的规则只对对应路由生效。
   for (const rule of BLACKLIST_EXACT) {
+    if (rule.routes && !rule.routes.includes(routeId)) continue;
     if (normalized === rule.pattern) return rule;
   }
   for (const rule of BLACKLIST_PREFIX) {
+    if (rule.routes && !rule.routes.includes(routeId)) continue;
     if (normalized === rule.pattern || normalized.startsWith(`${rule.pattern}/`)) {
       return rule;
     }
   }
   for (const rule of BLACKLIST_WILDCARD) {
+    if (rule.routes && !rule.routes.includes(routeId)) continue;
     if (rule.regex.test(normalized)) return rule;
+  }
+  return null;
+}
+
+// 仓库 ID 提取仅限于可能出现 owner/repo 的 GitHub 主机。
+// api.github.com 用 /repos/{owner}/{repo}，其余主机用路径前两段。
+const REPOSITORY_OWNER_REPO_HOSTS = new Set([
+  "github.com",
+  "raw.githubusercontent.com",
+  "codeload.github.com",
+  "media.githubusercontent.com",
+]);
+
+function canonicalRepositoryId(owner, repo) {
+  if (typeof owner !== "string" || typeof repo !== "string") return null;
+  const normalizedOwner = owner.trim().toLowerCase();
+  let normalizedRepo = repo.trim().toLowerCase();
+  if (normalizedRepo.endsWith(".git")) normalizedRepo = normalizedRepo.slice(0, -4);
+  if (
+    !/^[a-z0-9_.-]+$/.test(normalizedOwner) ||
+    !/^[a-z0-9_.-]+$/.test(normalizedRepo)
+  ) {
+    return null;
+  }
+  return `${normalizedOwner}/${normalizedRepo}`;
+}
+
+const BLOCKED_REPOSITORY_BY_ID = new Map();
+for (const entry of BLOCKED_REPOSITORIES) {
+  const parts = String(entry.repo ?? "").split("/");
+  if (parts.length !== 2) {
+    throw new Error(`Invalid blocked repository entry: ${entry.id}`);
+  }
+  const repositoryId = canonicalRepositoryId(parts[0], parts[1]);
+  if (!repositoryId) {
+    throw new Error(`Invalid blocked repository entry: ${entry.id}`);
+  }
+  if (BLOCKED_REPOSITORY_BY_ID.has(repositoryId)) {
+    throw new Error(`Duplicate blocked repository entry: ${repositoryId}`);
+  }
+  BLOCKED_REPOSITORY_BY_ID.set(repositoryId, entry);
+}
+
+function compileRepositoryGlob(pattern) {
+  if (typeof pattern !== "string" || pattern.length === 0) {
+    throw new Error("Invalid blocked repository pattern");
+  }
+  const source = pattern.toLowerCase().split("*").map(escapeRegExp).join(".*");
+  return new RegExp(`^${source}$`);
+}
+
+const BLOCKED_REPOSITORY_PATTERN_RULES = Object.freeze(
+  BLOCKED_REPOSITORY_PATTERNS.map((rule) =>
+    Object.freeze({ ...rule, regex: compileRepositoryGlob(rule.pattern) }),
+  ),
+);
+
+function getRepositoryIdFromPath(hostname, pathname) {
+  if (!hostname) return null;
+  const normalized = normalizePathForMatch(pathname);
+  if (!normalized) return null;
+  const segments = normalized.split("/").slice(1);
+
+  if (hostname === "api.github.com") {
+    if (segments[0] !== "repos") return null;
+    return canonicalRepositoryId(segments[1], segments[2]);
+  }
+  if (!REPOSITORY_OWNER_REPO_HOSTS.has(hostname)) return null;
+  return canonicalRepositoryId(segments[0], segments[1]);
+}
+
+/**
+ * 返回命中的仓库黑名单条目，或 null。
+ * 支持传入主机名字符串、包含 hostname 的 URL，或包含 upstreamHost 的 route。
+ * 仓库名大小写不敏感，`.git` 后缀会先去掉。
+ */
+export function matchBlockedRepository(hostOrRoute, pathname) {
+  const hostname =
+    typeof hostOrRoute === "string"
+      ? hostOrRoute
+      : hostOrRoute?.hostname ?? hostOrRoute?.upstreamHost;
+  if (!hostname) return null;
+  const repositoryId = getRepositoryIdFromPath(hostname, pathname);
+  if (!repositoryId) return null;
+
+  // 先精确列表，再宽松模式。对同一仓库只记录先命中的规则 id。
+  const exact = BLOCKED_REPOSITORY_BY_ID.get(repositoryId);
+  if (exact) return exact;
+  for (const rule of BLOCKED_REPOSITORY_PATTERN_RULES) {
+    if (rule.regex.test(repositoryId)) return rule;
   }
   return null;
 }
@@ -543,8 +909,15 @@ function mapUpstreamUrlToProxy(target, route) {
       : DEFAULT_PREFIX_BY_HOST.get(target.hostname);
   if (!prefix) return null;
 
-  const targetRule = matchBlacklistPath(target.pathname);
+  const targetRoute =
+    target.hostname === route.upstreamHost
+      ? route
+      : PRIMARY_ROUTE_BY_HOST.get(target.hostname) ?? null;
+  const targetRule = matchBlacklistPath(target.pathname, targetRoute);
   if (targetRule) return { rule: targetRule };
+
+  const targetRepositoryRule = matchBlockedRepository(target.hostname, target.pathname);
+  if (targetRepositoryRule) return { rule: targetRepositoryRule };
 
   const targetPath = target.pathname.startsWith("/")
     ? target.pathname
@@ -897,11 +1270,17 @@ export async function fetchUpstream(initialUrl, init, options) {
       throw new ProxyError("TOO_MANY_REDIRECTS", 502);
     }
 
-    // 重定向目标也要过黑名单，防止 GitHub 把代理引导到敏感路径。
-    const targetRule = matchBlacklistPath(target.pathname);
+    // 重定向目标也要过黑名单，防止 GitHub 把代理引导到敏感路径/仓库。
+    const targetRoute = PRIMARY_ROUTE_BY_HOST.get(target.hostname) ?? null;
+    const targetRule = matchBlacklistPath(target.pathname, targetRoute);
     if (targetRule) {
       await cancelResponseBody(response);
       throw new ProxyError("BLACKLISTED", 403, { ruleId: targetRule.id });
+    }
+    const targetRepositoryRule = matchBlockedRepository(target.hostname, target.pathname);
+    if (targetRepositoryRule) {
+      await cancelResponseBody(response);
+      throw new ProxyError("BLACKLISTED", 403, { ruleId: targetRepositoryRule.id });
     }
 
     await cancelResponseBody(response);
@@ -1168,7 +1547,7 @@ export default {
       if (!upstreamPathNormalized) {
         return errorResponse(400, "bad_request", "Malformed request path.", requestId, method);
       }
-      const upstreamRule = matchBlacklistPath(upstreamPathNormalized);
+      const upstreamRule = matchBlacklistPath(upstreamPathNormalized, route);
       if (upstreamRule) {
         logBlacklistHit({
           requestId,
@@ -1176,6 +1555,24 @@ export default {
           route: route.id,
           path: logPath,
           ruleId: upstreamRule.id,
+        });
+        return errorResponse(
+          403,
+          "forbidden",
+          "Access to this path is not permitted.",
+          requestId,
+          method,
+        );
+      }
+
+      const blockedRepository = matchBlockedRepository(route, upstreamPathNormalized);
+      if (blockedRepository) {
+        logBlacklistHit({
+          requestId,
+          method,
+          route: route.id,
+          path: logPath,
+          ruleId: blockedRepository.id,
         });
         return errorResponse(
           403,

@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import worker, {
   ALLOWED_UPSTREAM_HOSTS,
   BLACKLIST_RULES,
+  BLOCKED_REPOSITORIES,
+  BLOCKED_REPOSITORY_PATTERNS,
   CONFIG,
   ROUTES,
   ProxyError,
@@ -14,6 +16,7 @@ import worker, {
   fetchUpstreamHop,
   findRoute,
   matchBlacklistPath,
+  matchBlockedRepository,
   normalizePathForMatch,
   resolveConfig,
   sanitizeRequestHeaders,
@@ -168,6 +171,161 @@ test("黑名单匹配解码、大小写、重复斜杠、点段和编码绕过",
   assert.ok(BLACKLIST_RULES.exact.length > 0);
   assert.ok(BLACKLIST_RULES.prefix.length > 0);
   assert.ok(BLACKLIST_RULES.wildcard.length > 0);
+});
+
+test("敏感路径补充覆盖认证流程、组织页面、秘密文件和仅 API 端点", () => {
+  // 认证/账号流程的顶层入口
+  assert.equal(matchBlacklistPath("/sessions").id, "auth.sessions");
+  assert.equal(matchBlacklistPath("/sessions/verified-device").id, "auth.sessions");
+  assert.equal(matchBlacklistPath("/signup").id, "auth.signup");
+  assert.equal(matchBlacklistPath("/password_reset").id, "auth.password-reset");
+  assert.equal(matchBlacklistPath("/join").id, "auth.join");
+  assert.equal(matchBlacklistPath("/account_verifications").id, "auth.account-verifications");
+  assert.equal(matchBlacklistPath("/notifications").id, "account.notifications");
+  assert.equal(matchBlacklistPath("/codespaces/foo").id, "account.codespaces");
+
+  // 组织成员、SSO、团队/邀请与管理页
+  assert.equal(matchBlacklistPath("/orgs/acme/people").id, "org.people");
+  assert.equal(matchBlacklistPath("/orgs/acme/people/alice").id, "org.people.children");
+  assert.equal(matchBlacklistPath("/orgs/acme/sso").id, "org.sso");
+  assert.equal(matchBlacklistPath("/orgs/acme/sso/configure").id, "org.sso.children");
+  assert.equal(matchBlacklistPath("/orgs/acme/teams/core").id, "org.teams.children");
+  assert.equal(matchBlacklistPath("/orgs/acme/invitations").id, "org.invitations");
+  assert.equal(matchBlacklistPath("/orgs/acme/settings").id, "org.admin-settings");
+  assert.equal(matchBlacklistPath("/enterprises/acme/settings").id, "enterprise.settings");
+
+  // Git 元数据目录与常见凭据文件
+  assert.equal(matchBlacklistPath("/.git/config").id, "secret.git-config");
+  assert.equal(matchBlacklistPath("/.git").id, "secret.git-dir");
+  assert.equal(matchBlacklistPath("/.git/HEAD").id, "secret.git-dir.children");
+  assert.equal(matchBlacklistPath("/home/.git-credentials").id, "secret.git-credentials");
+  assert.equal(matchBlacklistPath("/home/.netrc").id, "secret.netrc");
+  assert.equal(matchBlacklistPath("/home/.pypirc").id, "secret.pypirc");
+  assert.equal(matchBlacklistPath("/home/.npmrc").id, "secret.npmrc");
+  assert.equal(matchBlacklistPath("/home/.aws/credentials").id, "secret.aws-credentials");
+  assert.equal(matchBlacklistPath("/home/.kube/config").id, "secret.kube-config");
+  assert.equal(matchBlacklistPath("/home/.docker/config.json").id, "secret.docker-config");
+  assert.equal(matchBlacklistPath("/home/.gnupg/secring.gpg").id, "secret.gnupg-dir.children");
+  assert.equal(matchBlacklistPath("/home/id_rsa").id, "secret.ssh-private-key-rsa");
+  assert.equal(matchBlacklistPath("/home/id_ed25519").id, "secret.ssh-private-key-ed25519");
+  assert.equal(matchBlacklistPath("/home/wp-config.php").id, "secret.wp-config");
+  assert.equal(matchBlacklistPath("/home/.env.local").id, "secret.env-local");
+  assert.equal(matchBlacklistPath("/home/.env.production").id, "secret.env-production");
+  assert.equal(matchBlacklistPath("/home/.env.production.local").id, "secret.env-production-local");
+  assert.equal(matchBlacklistPath("/home/.env.development.local").id, "secret.env-development-local");
+  assert.equal(matchBlacklistPath("/home/.envrc").id, "secret.envrc");
+
+  // 不应误伤公开模板/占位文件
+  assert.equal(matchBlacklistPath("/home/.env.example"), null);
+  assert.equal(matchBlacklistPath("/home/.env.sample"), null);
+  assert.equal(matchBlacklistPath("/home/.gitignore"), null);
+  assert.equal(matchBlacklistPath("/home/id_rsa.pub"), null);
+
+  // 仅 API 路由的规则必须在解析出 route=api 后生效
+  assert.equal(matchBlacklistPath("/user/keys"), null);
+  assert.equal(matchBlacklistPath("/user/keys", { id: "api" }).id, "api.user-keys");
+  assert.equal(matchBlacklistPath("/user/keys/123", { id: "api" }).id, "api.user-keys.children");
+  assert.equal(matchBlacklistPath("/user/keys", { id: "github" }), null);
+  assert.equal(matchBlacklistPath("/user/keys", { id: "raw" }), null);
+  assert.equal(
+    matchBlacklistPath("/repos/acme/demo/actions/secrets", { id: "api" }).id,
+    "api.repo-actions-secrets",
+  );
+  assert.equal(
+    matchBlacklistPath("/repos/acme/demo/actions/secrets/1", { id: "api" }).id,
+    "api.repo-actions-secrets.children",
+  );
+  assert.equal(matchBlacklistPath("/repos/acme/demo/actions/secrets"), null);
+  assert.equal(
+    matchBlacklistPath("/repos/acme/demo/actions/secrets", { id: "raw" }),
+    null,
+  );
+  assert.equal(
+    matchBlacklistPath("/orgs/acme/actions/secrets", { id: "api" }).id,
+    "api.org-actions-secrets",
+  );
+
+  // 宽松模式：账户、GraphQL、数字仓库 ID 和管理命名空间整段拦截。
+  assert.equal(matchBlacklistPath("/user", { id: "api" }).id, "api.user-all");
+  assert.equal(matchBlacklistPath("/user/repos", { id: "api" }).id, "api.user-all.children");
+  assert.equal(matchBlacklistPath("/app", { id: "api" }).id, "api.app-all");
+  assert.equal(matchBlacklistPath("/installation/repositories", { id: "api" }).id, "api.installation-all.children");
+  assert.equal(matchBlacklistPath("/graphql", { id: "api" }).id, "api.graphql");
+  assert.equal(matchBlacklistPath("/repositories/123", { id: "api" }).id, "api.repositories.children");
+  assert.equal(matchBlacklistPath("/gists", { id: "api" }).id, "api.gists");
+  assert.equal(matchBlacklistPath("/search/code", { id: "api" }).id, "api.search-code");
+  assert.equal(
+    matchBlacklistPath("/repos/acme/demo/actions/runs", { id: "api" }).id,
+    "api.repo-actions.children",
+  );
+  assert.equal(
+    matchBlacklistPath("/repos/acme/demo/dependabot/alerts", { id: "api" }).id,
+    "api.repo-dependabot.children",
+  );
+  assert.equal(
+    matchBlacklistPath("/orgs/acme/members", { id: "api" }).id,
+    "api.org-members",
+  );
+  assert.equal(
+    matchBlacklistPath("/orgs/acme/actions/runs", { id: "api" }).id,
+    "api.org-actions.children",
+  );
+  assert.equal(matchBlacklistPath("/graphql", { id: "github" }), null);
+  assert.equal(matchBlacklistPath("/graphql", { id: "raw" }), null);
+  assert.equal(matchBlacklistPath("/repositories/123", { id: "github" }), null);
+
+  // 既有规则保持原行为
+  assert.equal(matchBlacklistPath("/repos/acme/demo/keys").id, "repo.api-keys");
+});
+
+test("仓库黑名单按 owner/repo 匹配，精确名单优先，宽松关键词可覆盖安全研究仓库", () => {
+  assert.ok(BLOCKED_REPOSITORIES.length >= 1);
+  assert.ok(BLOCKED_REPOSITORY_PATTERNS.length >= 1);
+
+  assert.equal(matchBlockedRepository("github.com", "/ytisf/theZoo").id, "repo.live-malware-archive");
+  assert.equal(matchBlockedRepository("github.com", "/YTISF/THEZOO/tree/master").id, "repo.live-malware-archive");
+  assert.equal(matchBlockedRepository("github.com", "/ytisf/theZoo.git").id, "repo.live-malware-archive");
+  assert.equal(
+    matchBlockedRepository({ upstreamHost: "api.github.com" }, "/repos/ytisf/theZoo/contents").id,
+    "repo.live-malware-archive",
+  );
+  assert.equal(
+    matchBlockedRepository("raw.githubusercontent.com", "/0xDanielLopez/phishing_kits/main/README.md").id,
+    "repo.phishing-kit-archive",
+  );
+  assert.equal(
+    matchBlockedRepository("codeload.github.com", "/M4cs/BlackEye-Python/tar.gz/refs/heads/main").id,
+    "repo.phishing-kit-generator",
+  );
+  assert.equal(
+    matchBlockedRepository("media.githubusercontent.com", "/Endermanch/MalwareDatabase/main/sample.bin").id,
+    "repo.malware-collection",
+  );
+
+  // 精确名单优先于宽松模式，日志仍能区分具体条目。
+  assert.equal(
+    matchBlockedRepository("github.com", "/Endermanch/MalwareDatabase").id,
+    "repo.malware-collection",
+  );
+
+  // 宽松模式：宁错杀不放过，owner 或 repo 任一段含关键词都会命中。
+  assert.equal(matchBlockedRepository("github.com", "/attacker/MyMalwareKit").id, "repo-pattern.malware");
+  assert.equal(matchBlockedRepository("github.com", "/x/Phishing-Kit").id, "repo-pattern.phish");
+  assert.equal(matchBlockedRepository("github.com", "/x/Blazing-DDoS").id, "repo-pattern.ddos");
+  assert.equal(matchBlockedRepository("github.com", "/x/cracked-software").id, "repo-pattern.crack");
+  assert.equal(matchBlockedRepository("github.com", "/x/keygen").id, "repo-pattern.keygen");
+  assert.equal(matchBlockedRepository("github.com", "/x/shellcode").id, "repo-pattern.shellcode");
+  assert.equal(matchBlockedRepository("github.com", "/MalwareLab/clean-case").id, "repo-pattern.malware");
+  assert.equal(matchBlockedRepository("github.com", "/security/malware-analysis").id, "repo-pattern.malware");
+
+  // 精确名单不会按前缀命中；模式未覆盖的普通仓库继续放行。
+  assert.equal(matchBlockedRepository("github.com", "/ytisf/theZoo-extra"), null);
+  assert.equal(matchBlockedRepository("github.com", "/ytisf/theZoo-extra/file"), null);
+  assert.equal(matchBlockedRepository("github.com", "/octocat/Hello-World"), null);
+  assert.equal(matchBlockedRepository("github.com", "/x/awesome-cheatsheets"), null);
+  assert.equal(matchBlockedRepository("github.githubassets.com", "/ytisf/theZoo/file"), null);
+  assert.equal(matchBlockedRepository("raw.githubusercontent.com", "/user/keys"), null);
+  assert.equal(matchBlockedRepository("github.com", "/user/keys"), null);
 });
 
 // ---------------------------------------------------------------------------
@@ -487,6 +645,149 @@ test("GET /api/.../keys 会在上游路径检查阶段命中，而不是回退�
   assert.doesNotMatch(joinedLogs, /ANOTHER_SECRET/);
 });
 
+test("补充敏感路径在 Worker 中命中，且不泄露规则", async () => {
+  expectNoFetch();
+  const blacklistLogs = captureConsole("warn");
+
+  const cases = [
+    "/signup",
+    "/account_verifications",
+    "/notifications",
+    "/sessions/verified-device",
+    "/orgs/acme/people",
+    "/api/user/keys?token={{SECRET_f8ee6144}}",
+    "/api/user/repos?token={{SECRET_f8ee6144}}",
+    "/api/app",
+    "/api/installation/repositories",
+    "/api/graphql?query=viewer",
+    "/api/repositories/123",
+    "/api/gists",
+    "/api/search/code?q=repo:ytisf/theZoo",
+    "/api/repos/acme/demo/actions/secrets?token={{SECRET_f8ee6144}}",
+    "/api/repos/acme/demo/actions/runs?token={{SECRET_f8ee6144}}",
+    "/api/orgs/acme/members",
+    "/raw/acme/demo/main/.git/HEAD",
+    "/raw/acme/demo/main/id_rsa",
+  ];
+
+  for (const path of cases) {
+    const response = await worker.fetch(proxyRequest(path), {}, {});
+    assert.equal(response.status, 403, path);
+    const body = await response.json();
+    assert.equal(body.error, "forbidden");
+    assert.equal(body.message, "Access to this path is not permitted.");
+    assert.doesNotMatch(
+      JSON.stringify(body),
+      /api\.user-keys|api\.repo-actions-secrets|api\.graphql|secret\.ssh-private-key/,
+    );
+  }
+
+  const joinedLogs = blacklistLogs.join("\n");
+  assert.match(joinedLogs, /auth\.signup/);
+  assert.match(joinedLogs, /api\.user-keys/);
+  assert.match(joinedLogs, /api\.user-all\.children/);
+  assert.match(joinedLogs, /api\.graphql/);
+  assert.match(joinedLogs, /api\.repositories\.children/);
+  assert.match(joinedLogs, /api\.repo-actions-secrets/);
+  assert.match(joinedLogs, /api\.repo-actions\.children/);
+  assert.match(joinedLogs, /api\.org-members/);
+  assert.match(joinedLogs, /secret\.ssh-private-key-rsa/);
+  assert.doesNotMatch(joinedLogs, /\?token=/);
+  assert.doesNotMatch(joinedLogs, /SECRET_f8ee6144/);
+});
+
+test("仓库级黑名单对仓库页、Raw、API、Release 和自动路径统一 403", async () => {
+  expectNoFetch();
+  const blacklistLogs = captureConsole("warn");
+
+  const cases = [
+    "/github/ytisf/theZoo",
+    "/github/ytisf/theZoo/tree/master?token={{SECRET_9acbd5cb}}",
+    "/raw/ytisf/theZoo/master/README.md",
+    "/api/repos/ytisf/theZoo?token={{SECRET_9acbd5cb}}",
+    "/release/ytisf/theZoo/releases/download/v1/app.zip",
+    "/ytisf/theZoo",
+    "/https://github.com/ytisf/theZoo",
+    "/https://raw.githubusercontent.com/ytisf/theZoo/master/README.md",
+    "/https://api.github.com/repos/ytisf/theZoo",
+    "/github/ytisf/theZoo.git",
+    "/api/repos/0xDanielLopez/phishing_kits/contents",
+    "/github/M4cs/BlackEye-Python",
+    "/github/Endermanch/MalwareDatabase",
+    "/github/attacker/MyMalwareKit",
+    "/api/repos/acme/Phishing-Kit",
+    "/github/acme/Blazing-DDoS",
+    "/github/MalwareLab/clean-case",
+    "/raw/acme/windows-cracked-software/main/README.md",
+  ];
+
+  for (const path of cases) {
+    const response = await worker.fetch(proxyRequest(path), {}, {});
+    assert.equal(response.status, 403, path);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const body = await response.json();
+    assert.equal(body.error, "forbidden");
+    assert.equal(body.message, "Access to this path is not permitted.");
+    assert.doesNotMatch(
+      JSON.stringify(body),
+      /repo\.live-malware-archive|repo\.phishing|repo\.malware|repo-pattern|BLOCKED_REPOSITORIES/,
+    );
+  }
+
+  const joinedLogs = blacklistLogs.join("\n");
+  assert.match(joinedLogs, /github_proxy\.blacklist_hit/);
+  assert.match(joinedLogs, /repo\.live-malware-archive/);
+  assert.match(joinedLogs, /repo\.phishing-kit-archive/);
+  assert.match(joinedLogs, /repo-pattern\.malware/);
+  assert.match(joinedLogs, /repo-pattern\.phish/);
+  assert.match(joinedLogs, /repo-pattern\.ddos/);
+  assert.match(joinedLogs, /repo-pattern\.crack/);
+  assert.doesNotMatch(joinedLogs, /\?token=/);
+  assert.doesNotMatch(joinedLogs, /SECRET_9acbd5cb/);
+});
+
+test("仓库级黑名单的显式条目不按前缀误伤，未命中模式的普通仓库保持可访问", async () => {
+  installFetch(() => new Response("ok", { status: 200 }));
+
+  const cases = [
+    "/github/ytisf/theZoo-extra",
+    "/raw/ytisf/theZoo-extra/main/README.md",
+    "/github/octocat/Hello-World",
+    "/api/repos/octocat/Hello-World",
+  ];
+  for (const path of cases) {
+    const response = await worker.fetch(proxyRequest(path), {}, {});
+    assert.equal(response.status, 200, path);
+    await response.text();
+  }
+});
+
+test("上游重定向到被封仓库或仅 API 敏感路径时返回 403", async () => {
+  const blacklistLogs = captureConsole("warn");
+  const locations = [
+    ["https://github.com/ytisf/theZoo", /repo\.live-malware-archive/],
+    ["https://api.github.com/user/keys", /api\.user-keys/],
+  ];
+
+  for (const [location, expectedRule] of locations) {
+    installFetch(() => new Response(null, {
+      status: 302,
+      headers: { location },
+    }));
+
+    const response = await worker.fetch(
+      proxyRequest("/github/octocat/Hello-World"),
+      {},
+      {},
+    );
+    assert.equal(response.status, 403, location);
+    assert.match(blacklistLogs.join("\n"), expectedRule);
+  }
+
+  const joinedLogs = blacklistLogs.join("\n");
+  assert.match(joinedLogs, /github_proxy\.blacklist_hit/);
+});
+
 // ---------------------------------------------------------------------------
 // 响应头、重定向、Link
 // ---------------------------------------------------------------------------
@@ -507,8 +808,8 @@ test("响应头会移除 Set-Cookie/CSP/HSTS/Alt-Svc，并重写 Location 与 Li
       "cache-control": "public, max-age=60",
       "connection": "x-secret-hop",
       "x-secret-hop": "must-go",
-      location: "https://api.github.com/repositories/123",
-      link: '<https://api.github.com/repositories/123/issues?page=2&per_page=1>; rel="next", <https://api.github.com/repositories/123/issues?page=5&per_page=1>; rel="last"',
+      location: "https://api.github.com/repos/cloudflare/workers-sdk/issues?page=2",
+      link: '<https://api.github.com/repos/cloudflare/workers-sdk/issues?page=2&per_page=1>; rel="next", <https://api.github.com/repos/cloudflare/workers-sdk/issues?page=5&per_page=1>; rel="last"',
     },
   }));
 
@@ -529,14 +830,17 @@ test("响应头会移除 Set-Cookie/CSP/HSTS/Alt-Svc，并重写 Location 与 Li
   assert.equal(response.headers.get("x-secret-hop"), null);
   assert.equal(response.headers.get("x-github-request-id"), "REQUEST-ID-123");
   assert.ok(response.headers.get("x-request-id"));
-  assert.equal(response.headers.get("location"), "/api/repositories/123");
-  assert.match(
-    response.headers.get("link"),
-    /<\/api\/repositories\/123\/issues\?page=2&per_page=1>; rel="next"/,
+  assert.equal(
+    response.headers.get("location"),
+    "/api/repos/cloudflare/workers-sdk/issues?page=2",
   );
   assert.match(
     response.headers.get("link"),
-    /<\/api\/repositories\/123\/issues\?page=5&per_page=1>; rel="last"/,
+    /<\/api\/repos\/cloudflare\/workers-sdk\/issues\?page=2&per_page=1>; rel="next"/,
+  );
+  assert.match(
+    response.headers.get("link"),
+    /<\/api\/repos\/cloudflare\/workers-sdk\/issues\?page=5&per_page=1>; rel="last"/,
   );
 });
 
