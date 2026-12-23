@@ -28,7 +28,7 @@ jobs:
           node-version: 22
 
       # 仓库 Secrets 需要配置：
-      #   CLOUDFLARE_API_TOKEN  — Workers Scripts:Edit 权限的 API Token
+      #   CLOUDFLARE_API_TOKEN  — Workers 产品 Editor 权限的 API Token
       #   CLOUDFLARE_ACCOUNT_ID — Cloudflare Account ID
       - name: Deploy Worker
         uses: cloudflare/wrangler-action@v4

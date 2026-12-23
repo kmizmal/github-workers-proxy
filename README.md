@@ -68,8 +68,10 @@ workers_dev = true
 
 | Secret | 说明 |
 | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | Cloudflare API Token；至少需要 **Account → Workers Scripts → Edit** 权限（自定义域名/路由另需 Zone 的 Workers Routes 权限） |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API Token；至少需要 Workers 产品范围 **Editor** 权限（旧称 Workers Scripts:Edit）；自定义域名/路由另需 Zone 的 **Workers Routes:Write** 权限 |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare 账号的 Account ID |
+
+可直接使用 Cloudflare 的 **Edit Cloudflare Workers** Token 模板。权限说明见 [Cloudflare Workers CI/CD 文档](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)。
 
 也可以用 `gh` 设置（命令会交互式提示输入值，不要把值写进命令行历史）：
 
