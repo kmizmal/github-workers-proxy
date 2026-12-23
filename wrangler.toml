@@ -1,0 +1,17 @@
+name = "github-workers-proxy"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# request.signal（客户端断开通知）从 compatibility_date >= 2026-11-17 开始生效。
+#
+# 可选运行参数（不配置时使用 src/index.js 中的默认值）：
+# [vars]
+# UPSTREAM_HEADERS_TIMEOUT_MS = "15000"
+# UPSTREAM_BODY_IDLE_TIMEOUT_MS = "30000"
+# MAX_REDIRECTS = "3"
+#
+# 自定义域名示例：
+# routes = [
+#   { pattern = "github-proxy.example.com", custom_domain = true }
+# ]
